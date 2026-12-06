@@ -47,6 +47,8 @@ public enum AuthenticationError: Swift.Error, LocalizedError, Equatable, Sendabl
     case missingPasswordForNonFederatedAccount
     /// None of Apple's available sign-in service-key sources returned a usable key.
     case serviceKeyResolutionFailed(attempts: [AppleServiceKeyAttempt])
+    /// Apple temporarily refused or throttled the sign-in request (for example, HTTP 400 with code `-900007` or HTTP 503).
+    case signInTemporarilyUnavailable(statusCode: Int, code: String?, message: String?)
     
     /// A user-visible error description.
     public var errorDescription: String? {
@@ -97,6 +99,15 @@ public enum AuthenticationError: Swift.Error, LocalizedError, Equatable, Sendabl
                 .map { "\($0.source.displayName): \($0.failure.displayName)" }
                 .joined(separator: "; ")
             return "Could not retrieve Apple's sign-in service key. \(details)"
+        case let .signInTemporarilyUnavailable(statusCode, code, message):
+            var details = ["HTTP \(statusCode)"]
+            if let code = code?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+                details.append("code \(code)")
+            }
+            if let message = message?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty {
+                details.append(message)
+            }
+            return "Apple temporarily refused the sign-in request (\(details.joined(separator: ", "))). Wait a moment and try again, or sign in at https://account.apple.com to verify your account status."
         }
     }
 }

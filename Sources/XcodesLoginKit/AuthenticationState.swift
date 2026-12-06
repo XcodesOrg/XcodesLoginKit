@@ -179,9 +179,44 @@ public struct AppleSessionData: Equatable, Identifiable, Sendable {
 }
 
 /// A service error returned by Apple's authentication endpoints.
-public struct ServiceError: Decodable, Equatable, Sendable  {
-    let code: String
-    let message: String
+public struct ServiceError: Decodable, Equatable, Sendable, CustomStringConvertible {
+    /// Apple's error code string (for example, `"-900007"` or `"-20209"`).
+    public let code: String
+    /// Optional human-readable error message from Apple.
+    public let message: String?
+    /// Whether Apple suggests suppressing dismissal of the error UI.
+    public let suppressDismissal: Bool?
+
+    public init(code: String, message: String? = nil, suppressDismissal: Bool? = nil) {
+        self.code = code
+        self.message = message
+        self.suppressDismissal = suppressDismissal
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case code
+        case message
+        case suppressDismissal
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let stringCode = try? container.decode(String.self, forKey: .code) {
+            self.code = stringCode
+        } else {
+            let intCode = try container.decode(Int.self, forKey: .code)
+            self.code = String(intCode)
+        }
+        self.message = try container.decodeIfPresent(String.self, forKey: .message)
+        self.suppressDismissal = try container.decodeIfPresent(Bool.self, forKey: .suppressDismissal)
+    }
+
+    public var description: String {
+        if let message = message?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty {
+            return "\(code): \(message)"
+        }
+        return code
+    }
 }
 
 /// Challenge data used by Apple's FSA/security-key flow.
@@ -213,15 +248,6 @@ public enum SecurityCode: Sendable {
 struct SignInResponse: Decodable, Sendable {
     let authType: String?
     let serviceErrors: [ServiceError]?
-    
-    struct ServiceError: Decodable, CustomStringConvertible, Sendable {
-        let code: String
-        let message: String
-        
-        var description: String {
-            return "\(code): \(message)"
-        }
-    }
 }
 
 /// Apple's SRP initialization response.

@@ -9,6 +9,7 @@ import AsyncNetworkService
 import Foundation
 import Crypto
 import CommonCrypto
+import os
 import SRP
 
 /// Performs Apple Developer authentication requests and manages the cookies for those requests.
@@ -19,9 +20,19 @@ import SRP
 /// The client stores successful authentication cookies in the `URLSession` passed to ``init(urlSession:)``.
 public final class Client: Sendable {
     private static let authTypes = ["sa", "hsa", "non-sa", "hsa2"]
-    
+    private static let transientSignInRefusalCode = "-900007"
+    private static let accountLockedCode = "-20209"
+    private static let defaultSRPInitRetryDelay: Duration = .milliseconds(500)
+    private static let defaultMaxSRPInitAttempts = 2
+    private static let logger = Logger(
+        subsystem: "org.xcodes.XcodesLoginKit",
+        category: "Client"
+    )
+
     private let networkService: AsyncHTTPNetworkService
     private let serviceKeyResolver: AppleServiceKeyResolver
+    private let srpInitRetryDelay: Duration
+    private let maxSRPInitAttempts: Int
     
     /// Creates a client that uses the supplied URL session for all Apple authentication requests.
     ///
@@ -45,9 +56,16 @@ public final class Client: Sendable {
         )
     }
 
-    init(urlSession: URLSession, serviceKeyResolver: AppleServiceKeyResolver) {
+    init(
+        urlSession: URLSession,
+        serviceKeyResolver: AppleServiceKeyResolver,
+        srpInitRetryDelay: Duration = Client.defaultSRPInitRetryDelay,
+        maxSRPInitAttempts: Int = Client.defaultMaxSRPInitAttempts
+    ) {
         self.networkService = AsyncHTTPNetworkService(urlSession: urlSession)
         self.serviceKeyResolver = serviceKeyResolver
+        self.srpInitRetryDelay = srpInitRetryDelay
+        self.maxSRPInitAttempts = max(1, maxSRPInitAttempts)
     }
     
     /// The URL session used by the client.
@@ -99,22 +117,19 @@ public final class Client: Sendable {
 
     private func srpLogin(accountName: String, password: String, serviceKey: String) async throws -> AuthenticationState {
         let client = SRPClient(configuration: SRPConfiguration<SHA256>(.N2048))
-        let clientKeys = client.generateKeys()
+        let (clientKeys, srp) = try await performSRPInit(
+            accountName: accountName,
+            serviceKey: serviceKey,
+            client: client
+        )
         let a = clientKeys.public
-        
-        // Fixes issue https://github.com/RobotsAndPencils/XcodesApp/issues/360
-        // On 2023-02-23, Apple added a custom implementation of hashcash to their auth flow
-        // Without this addition, Apple ID's would get set to locked
-        let hashcash = try await loadHashcash(accountName: accountName, serviceKey: serviceKey)
-        
-        let srp: ServerSRPInitResponse = try await networkService.requestObject(URLRequest.SRPInit(serviceKey: serviceKey, a: Data(a.bytes).base64EncodedString(), accountName: accountName))
-        
+
         // SRP
-        guard let decodedB = Data(base64Encoded: srp.b) else {
+        guard let decodedB = Data(base64Encoded: srp.b), !decodedB.isEmpty else {
             throw AuthenticationError.srpInvalidPublicKey
         }
         
-        guard let decodedSalt = Data(base64Encoded: srp.salt) else {
+        guard let decodedSalt = Data(base64Encoded: srp.salt), !decodedSalt.isEmpty else {
             throw AuthenticationError.srpInvalidPublicKey
         }
         
@@ -127,43 +142,203 @@ public final class Client: Sendable {
         let m1 = client.calculateClientProof(username: accountName, salt: [UInt8](decodedSalt), clientPublicKey: a, serverPublicKey: .init([UInt8](decodedB)), sharedSecret: .init(sharedSecret.bytes))
         let m2 = client.calculateServerProof(clientPublicKey: a, clientProof: m1, sharedSecret: .init([UInt8](sharedSecret.bytes)))
 
+        // Fixes issue https://github.com/RobotsAndPencils/XcodesApp/issues/360
+        // On 2023-02-23, Apple added a custom implementation of hashcash to their auth flow.
+        // Fetch hashcash only after SRP init succeeds so failed init calls do not hit idmsa.apple.com unnecessarily.
+        let hashcash = try await loadHashcash(accountName: accountName, serviceKey: serviceKey)
+
         let result: (Data, URLResponse) = try await networkService.requestData(URLRequest.SRPComplete(serviceKey: serviceKey, hashcash: hashcash, accountName: accountName, c: srp.c, m1: Data(m1).base64EncodedString(), m2: Data(m2).base64EncodedString()), validators: [])
         
         guard let httpResponse = result.1 as? HTTPURLResponse else {
             throw NetworkError.invalidResponseFormat
         }
         let data = result.0
-        
-        var responseBody: SignInResponse
-        do {
-            responseBody = try JSONDecoder.networkJSONDecoder.decode(SignInResponse.self, from: data)
-        } catch {
-            throw NetworkError.decoding(error: error)
-        }
-        
-        
+        let responseBody = try? JSONDecoder.networkJSONDecoder.decode(SignInResponse.self, from: data)
+        let serviceErrors = responseBody?.serviceErrors?.isEmpty == false ? responseBody?.serviceErrors : nil
+
         switch httpResponse.statusCode {
         case 200:
+            if let serviceErrors {
+                if Self.isTransientRefusal(serviceErrors) {
+                    throw AuthenticationError.signInTemporarilyUnavailable(
+                        statusCode: httpResponse.statusCode,
+                        code: Self.transientSignInRefusalCode,
+                        message: Self.primaryMessage(from: serviceErrors, matchingCode: Self.transientSignInRefusalCode)
+                    )
+                }
+                throw AuthenticationError.unexpectedSignInResponse(
+                    statusCode: httpResponse.statusCode,
+                    message: Self.formattedServiceErrors(serviceErrors)
+                )
+            }
             return try await self.validateSession()
         case 401:
             throw AuthenticationError.invalidUsernameOrPassword(username: accountName)
         case 403:
-            let errorMessage = responseBody.serviceErrors?.first?.description.replacingOccurrences(of: "-20209: ", with: "") ?? ""
-            throw AuthenticationError.accountLocked(errorMessage)
+            if let responseBody {
+                let errorMessage = responseBody.serviceErrors?.first?.description.replacingOccurrences(of: "\(Self.accountLockedCode): ", with: "") ?? ""
+                throw AuthenticationError.accountLocked(errorMessage)
+            }
+            throw AuthenticationError.unexpectedSignInResponse(
+                statusCode: httpResponse.statusCode,
+                message: Self.bodyPreview(data)
+            )
         case 409:
             return try await self.handleTwoStepOrFactor(data: data, response: httpResponse, serviceKey: serviceKey)
-        case 412 where Client.authTypes.contains(responseBody.authType ?? ""):
+        case 412 where Client.authTypes.contains(responseBody?.authType ?? ""):
             throw AuthenticationError.appleIDAndPrivacyAcknowledgementRequired
+        case 400 where Self.isTransientRefusal(serviceErrors):
+            throw AuthenticationError.signInTemporarilyUnavailable(
+                statusCode: httpResponse.statusCode,
+                code: Self.transientSignInRefusalCode,
+                message: Self.primaryMessage(from: serviceErrors, matchingCode: Self.transientSignInRefusalCode)
+            )
+        case let code where Self.isTemporarilyUnavailableStatusCode(code):
+            throw AuthenticationError.signInTemporarilyUnavailable(
+                statusCode: code,
+                code: serviceErrors?.first?.code,
+                message: Self.primaryMessage(from: serviceErrors)
+            )
         default:
-            throw AuthenticationError.unexpectedSignInResponse(statusCode: httpResponse.statusCode,
-                                                 message: responseBody.serviceErrors?.map { $0.description }.joined(separator: ", "))
+            let message = Self.formattedServiceErrors(serviceErrors) ?? Self.bodyPreview(data)
+            throw AuthenticationError.unexpectedSignInResponse(
+                statusCode: httpResponse.statusCode,
+                message: message
+            )
         }
+    }
+
+    private func performSRPInit(
+        accountName: String,
+        serviceKey: String,
+        client: SRPClient<SHA256>
+    ) async throws -> (clientKeys: SRPKeyPair, response: ServerSRPInitResponse) {
+        for attempt in 0..<maxSRPInitAttempts {
+            try Task.checkCancellation()
+
+            let clientKeys = client.generateKeys()
+            let a = clientKeys.public
+
+            let (data, response) = try await networkService.requestData(
+                URLRequest.SRPInit(
+                    serviceKey: serviceKey,
+                    a: Data(a.bytes).base64EncodedString(),
+                    accountName: accountName
+                ),
+                validators: []
+            )
+
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw NetworkError.invalidResponseFormat
+            }
+
+            let errorBody = try? JSONDecoder.networkJSONDecoder.decode(SignInResponse.self, from: data)
+            let serviceErrors = errorBody?.serviceErrors?.isEmpty == false ? errorBody?.serviceErrors : nil
+
+            if 200..<300 ~= httpResponse.statusCode, serviceErrors == nil {
+                let srp: ServerSRPInitResponse
+                do {
+                    srp = try JSONDecoder.networkJSONDecoder.decode(ServerSRPInitResponse.self, from: data)
+                } catch {
+                    throw NetworkError.decoding(error: error)
+                }
+                guard srp.iteration > 0 else {
+                    throw AuthenticationError.unexpectedSignInResponse(
+                        statusCode: httpResponse.statusCode,
+                        message: "Invalid SRP iteration count (\(srp.iteration))."
+                    )
+                }
+                return (clientKeys, srp)
+            }
+
+            if Self.isTransientRefusal(serviceErrors) {
+                if attempt + 1 < maxSRPInitAttempts {
+                    Self.logger.warning("Apple returned transient SRP init error \(Self.transientSignInRefusalCode, privacy: .public) (HTTP \(httpResponse.statusCode, privacy: .public)); retrying once.")
+                    try Task.checkCancellation()
+                    if srpInitRetryDelay > .zero {
+                        try await Task.sleep(for: srpInitRetryDelay)
+                    }
+                    try Task.checkCancellation()
+                    continue
+                }
+                throw AuthenticationError.signInTemporarilyUnavailable(
+                    statusCode: httpResponse.statusCode,
+                    code: Self.transientSignInRefusalCode,
+                    message: Self.primaryMessage(from: serviceErrors, matchingCode: Self.transientSignInRefusalCode)
+                )
+            }
+
+            if Self.isTemporarilyUnavailableStatusCode(httpResponse.statusCode) {
+                throw AuthenticationError.signInTemporarilyUnavailable(
+                    statusCode: httpResponse.statusCode,
+                    code: serviceErrors?.first?.code,
+                    message: Self.primaryMessage(from: serviceErrors)
+                )
+            }
+
+            if httpResponse.statusCode == 403, let lockedError = serviceErrors?.first(where: { $0.code == Self.accountLockedCode }) {
+                let errorMessage = lockedError.description.replacingOccurrences(of: "\(Self.accountLockedCode): ", with: "")
+                throw AuthenticationError.accountLocked(errorMessage)
+            }
+
+            let message = Self.formattedServiceErrors(serviceErrors) ?? Self.bodyPreview(data)
+            throw AuthenticationError.unexpectedSignInResponse(
+                statusCode: httpResponse.statusCode,
+                message: message
+            )
+        }
+
+        throw AuthenticationError.unexpectedSignInResponse(statusCode: 0, message: nil)
+    }
+
+    private static func isTransientRefusal(_ serviceErrors: [ServiceError]?) -> Bool {
+        serviceErrors?.contains { $0.code == transientSignInRefusalCode } == true
+    }
+
+    private static func isTemporarilyUnavailableStatusCode(_ statusCode: Int) -> Bool {
+        statusCode == 429 || statusCode == 502 || statusCode == 503 || statusCode == 504
+    }
+
+    private static func formattedServiceErrors(_ serviceErrors: [ServiceError]?) -> String? {
+        guard let serviceErrors, !serviceErrors.isEmpty else { return nil }
+        return serviceErrors.map(\.description).joined(separator: ", ")
+    }
+
+    private static func primaryMessage(from serviceErrors: [ServiceError]?, matchingCode code: String? = nil) -> String? {
+        let candidate: ServiceError?
+        if let code {
+            candidate = serviceErrors?.first { $0.code == code }
+        } else {
+            candidate = serviceErrors?.first
+        }
+        guard let message = candidate?.message?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty else {
+            return nil
+        }
+        return message
+    }
+
+    private static func bodyPreview(_ data: Data) -> String? {
+        guard let body = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !body.isEmpty else {
+            return nil
+        }
+        return String(body.prefix(200))
     }
     
     func handleTwoStepOrFactor(data: Data, response: URLResponse, serviceKey: String) async throws -> AuthenticationState {
-        let httpResponse = response as! HTTPURLResponse
-        let sessionID = (httpResponse.allHeaderFields["X-Apple-ID-Session-Id"] as! String)
-        let scnt = (httpResponse.allHeaderFields["scnt"] as! String)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw NetworkError.invalidResponseFormat
+        }
+        guard
+            let sessionID = httpResponse.value(forHTTPHeaderField: "X-Apple-ID-Session-Id"),
+            let scnt = httpResponse.value(forHTTPHeaderField: "scnt")
+        else {
+            throw AuthenticationError.unexpectedSignInResponse(
+                statusCode: httpResponse.statusCode,
+                message: "Missing two-factor authentication session headers."
+            )
+        }
         
         let authOptions: AuthOptionsResponse = try await networkService.requestObject(URLRequest.authOptions(serviceKey: serviceKey, sessionID: sessionID, scnt: scnt))
         
@@ -210,10 +385,10 @@ public final class Client: Sendable {
         
         switch response.statusCode {
         case 200..<300:
-            guard let bitsString = response.allHeaderFields["X-Apple-HC-Bits"] as? String, let bits = UInt(bitsString) else {
+            guard let bitsString = response.value(forHTTPHeaderField: "X-Apple-HC-Bits"), let bits = UInt(bitsString) else {
                 throw AuthenticationError.invalidHashcash
             }
-            guard let challenge = response.allHeaderFields["X-Apple-HC-Challenge"] as? String else {
+            guard let challenge = response.value(forHTTPHeaderField: "X-Apple-HC-Challenge") else {
                 throw AuthenticationError.invalidHashcash
             }
             guard let hashcash = Hashcash().mint(resource: challenge, bits: bits) else {
@@ -222,6 +397,8 @@ public final class Client: Sendable {
             return (hashcash)
         case 400, 401:
             throw AuthenticationError.invalidHashcash
+        case let code where Self.isTemporarilyUnavailableStatusCode(code):
+            throw AuthenticationError.signInTemporarilyUnavailable(statusCode: code, code: nil, message: nil)
         case let code:
             throw AuthenticationError.badStatusCode(statusCode: code, data: nil, response: response)
         }
@@ -335,7 +512,7 @@ public final class Client: Sendable {
     }
     
     private func pbkdf2(password: String, saltData: Data, keyByteCount: Int, prf: CCPseudoRandomAlgorithm, rounds: Int, protocol srpProtocol: SRPProtocol) -> Data? {
-        guard let passwordData = password.data(using: .utf8) else { return nil }
+        guard rounds > 0, !saltData.isEmpty, let passwordData = password.data(using: .utf8) else { return nil }
         let hashedPasswordDataRaw = sha256(data: passwordData)
         let hashedPasswordData = switch srpProtocol {
         case .s2k: hashedPasswordDataRaw
