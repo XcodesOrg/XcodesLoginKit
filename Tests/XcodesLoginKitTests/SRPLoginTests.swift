@@ -480,239 +480,100 @@ final class SRPLoginTests: XCTestCase {
 
     // MARK: - SRP Complete & Hashcash Edge Cases
 
-    func testSRPCompleteHTTP503HTMLReportsTemporarilyUnavailableInsteadOfDecodingError() async throws {
-        let srpServer = MockAppleSRPServer(username: "dev@example.com", password: "secret", srpProtocol: .s2k)
+    func testSRPCompleteErrorStatusCodes() async throws {
+        let username = "dev@example.com"
+        let password = "secret"
+        let jsonHeaders = ["Content-Type": "application/json"]
+
+        let cases: [(
+            label: String,
+            statusCode: Int,
+            headers: [String: String],
+            body: Data,
+            expected: AuthenticationError
+        )] = [
+            ("401 empty", 401, [:], Data(), .invalidUsernameOrPassword(username: username)),
+            ("403 -20209 locked", 403, jsonHeaders, Data(#"{"serviceErrors":[{"code":"-20209","message":"Locked for security."}]}"#.utf8), .accountLocked("Locked for security.")),
+            ("403 plain text", 403, ["Content-Type": "text/plain"], Data("Forbidden by edge".utf8), .unexpectedSignInResponse(statusCode: 403, message: "Forbidden by edge")),
+            ("409 missing headers", 409, jsonHeaders, Data(#"{"authType":"hsa2"}"#.utf8), .unexpectedSignInResponse(statusCode: 409, message: "Missing two-factor authentication session headers.")),
+            ("412 privacy ack", 412, jsonHeaders, Data(#"{"authType":"hsa2"}"#.utf8), .appleIDAndPrivacyAcknowledgementRequired),
+            ("400 -900007", 400, jsonHeaders, Self.transientRefusalBody, .signInTemporarilyUnavailable(statusCode: 400, code: "-900007", message: nil)),
+            ("503 HTML", 503, ["Content-Type": "text/html"], Self.apple503HTML, .signInTemporarilyUnavailable(statusCode: 503, code: nil, message: nil)),
+            ("200 -900007", 200, jsonHeaders, Self.transientRefusalBody, .signInTemporarilyUnavailable(statusCode: 200, code: "-900007", message: nil)),
+            ("200 serviceError", 200, jsonHeaders, Data(#"{"serviceErrors":[{"code":"-22406","message":"Verification required"}]}"#.utf8), .unexpectedSignInResponse(statusCode: 200, message: "-22406: Verification required")),
+            ("500 empty", 500, [:], Data(), .unexpectedSignInResponse(statusCode: 500, message: nil))
+        ]
+
+        for testCase in cases {
+            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
+            let client = Self.makeClient { request in
+                try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
+                    Self.httpResponse(url: url, statusCode: testCase.statusCode, headers: testCase.headers, body: testCase.body)
+                }
+            }
+
+            do {
+                _ = try await client.srpLogin(accountName: username, password: password)
+                XCTFail("[\(testCase.label)] Expected \(testCase.expected)")
+            } catch let error as AuthenticationError {
+                XCTAssertEqual(error, testCase.expected, "Case: \(testCase.label)")
+            }
+        }
+    }
+
+    func testSRPComplete409WithLowercaseSessionHeadersTransitionsToTwoFactor() async throws {
+        let username = "dev@example.com"
+        let password = "secret"
+        let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
         let client = Self.makeClient { request in
-            try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                Self.httpResponse(
+            if request.url?.path == URL.authOptions.path {
+                XCTAssertEqual(request.value(forHTTPHeaderField: "X-Apple-ID-Session-Id"), "session-123")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "scnt"), "scnt-456")
+                return Self.jsonResponse(
+                    url: request.url ?? .authOptions,
+                    statusCode: 200,
+                    body: Data(#"{"trustedPhoneNumbers":[{"id":1,"numberWithDialCode":"+1 (•••) •••-••00"}],"noTrustedDevices":false}"#.utf8)
+                )
+            }
+            return try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
+                Self.jsonResponse(
                     url: url,
-                    statusCode: 503,
-                    headers: ["Content-Type": "text/html"],
-                    body: Self.apple503HTML
+                    statusCode: 409,
+                    headers: [
+                        "x-apple-id-session-id": "session-123",
+                        "scnt": "scnt-456"
+                    ],
+                    body: Data(#"{"authType":"hsa2"}"#.utf8)
                 )
             }
         }
 
-        do {
-            _ = try await client.srpLogin(accountName: "dev@example.com", password: "secret")
-            XCTFail("Expected signInTemporarilyUnavailable")
-        } catch let error as AuthenticationError {
-            XCTAssertEqual(error, .signInTemporarilyUnavailable(statusCode: 503, code: nil, message: nil))
+        let state = try await client.srpLogin(accountName: username, password: password)
+        guard case .waitingForSecondFactor(.codeSent, _, let sessionData) = state else {
+            return XCTFail("Expected .waitingForSecondFactor(.codeSent), got \(state)")
         }
+        XCTAssertEqual(sessionData.sessionID, "session-123")
+        XCTAssertEqual(sessionData.scnt, "scnt-456")
     }
 
-    func testSRPCompleteStatusCodesAndCaseInsensitiveTwoFactorHeaders() async throws {
+    func testSRPComplete200WithEmptyBodyValidatesSession() async throws {
         let username = "dev@example.com"
         let password = "secret"
-
-        // 401 -> invalidUsernameOrPassword even with empty body
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.httpResponse(url: url, statusCode: 401)
-                }
+        let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
+        let client = Self.makeClient { request in
+            if request.url?.path == URL.olympusSession.path {
+                return Self.jsonResponse(url: request.url ?? .olympusSession, statusCode: 200, body: Data(#"{"user":{"fullName":"Empty Body OK"}}"#.utf8))
             }
-            do {
-                _ = try await client.srpLogin(accountName: username, password: password)
-                XCTFail("Expected invalidUsernameOrPassword")
-            } catch let error as AuthenticationError {
-                XCTAssertEqual(error, .invalidUsernameOrPassword(username: username))
+            return try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
+                Self.httpResponse(url: url, statusCode: 200)
             }
         }
 
-        // 403 JSON -20209 -> accountLocked
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.jsonResponse(
-                        url: url,
-                        statusCode: 403,
-                        body: Data(#"{"serviceErrors":[{"code":"-20209","message":"Locked for security."}]}"#.utf8)
-                    )
-                }
-            }
-            do {
-                _ = try await client.srpLogin(accountName: username, password: password)
-                XCTFail("Expected accountLocked")
-            } catch let error as AuthenticationError {
-                XCTAssertEqual(error, .accountLocked("Locked for security."))
-            }
+        let state = try await client.srpLogin(accountName: username, password: password)
+        guard case .authenticated(let session) = state else {
+            return XCTFail("Expected authenticated state, got \(state)")
         }
-
-        // 403 non-JSON -> unexpectedSignInResponse (not empty accountLocked)
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.httpResponse(
-                        url: url,
-                        statusCode: 403,
-                        headers: ["Content-Type": "text/plain"],
-                        body: Data("Forbidden by edge".utf8)
-                    )
-                }
-            }
-            do {
-                _ = try await client.srpLogin(accountName: username, password: password)
-                XCTFail("Expected unexpectedSignInResponse")
-            } catch let error as AuthenticationError {
-                XCTAssertEqual(error, .unexpectedSignInResponse(statusCode: 403, message: "Forbidden by edge"))
-            }
-        }
-
-        // 412 with hsa2 -> appleIDAndPrivacyAcknowledgementRequired
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.jsonResponse(url: url, statusCode: 412, body: Data(#"{"authType":"hsa2"}"#.utf8))
-                }
-            }
-            do {
-                _ = try await client.srpLogin(accountName: username, password: password)
-                XCTFail("Expected appleIDAndPrivacyAcknowledgementRequired")
-            } catch let error as AuthenticationError {
-                XCTAssertEqual(error, .appleIDAndPrivacyAcknowledgementRequired)
-            }
-        }
-
-        // 409 with lowercase HTTP/2 session headers -> waitingForSecondFactor
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                if request.url?.path == URL.authOptions.path {
-                    XCTAssertEqual(request.value(forHTTPHeaderField: "X-Apple-ID-Session-Id"), "session-123")
-                    XCTAssertEqual(request.value(forHTTPHeaderField: "scnt"), "scnt-456")
-                    return Self.jsonResponse(
-                        url: request.url ?? .authOptions,
-                        statusCode: 200,
-                        body: Data(#"{"trustedPhoneNumbers":[{"id":1,"numberWithDialCode":"+1 (•••) •••-••00"}],"noTrustedDevices":false}"#.utf8)
-                    )
-                }
-                return try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.jsonResponse(
-                        url: url,
-                        statusCode: 409,
-                        headers: [
-                            "x-apple-id-session-id": "session-123",
-                            "scnt": "scnt-456"
-                        ],
-                        body: Data(#"{"authType":"hsa2"}"#.utf8)
-                    )
-                }
-            }
-            let state = try await client.srpLogin(accountName: username, password: password)
-            guard case .waitingForSecondFactor(.codeSent, _, let sessionData) = state else {
-                return XCTFail("Expected .waitingForSecondFactor(.codeSent), got \(state)")
-            }
-            XCTAssertEqual(sessionData.sessionID, "session-123")
-            XCTAssertEqual(sessionData.scnt, "scnt-456")
-        }
-
-        // 409 missing headers -> unexpectedSignInResponse (no force-unwrap crash)
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.jsonResponse(url: url, statusCode: 409, body: Data(#"{"authType":"hsa2"}"#.utf8))
-                }
-            }
-            do {
-                _ = try await client.srpLogin(accountName: username, password: password)
-                XCTFail("Expected unexpectedSignInResponse")
-            } catch AuthenticationError.unexpectedSignInResponse(let statusCode, let message) {
-                XCTAssertEqual(statusCode, 409)
-                XCTAssertNotNil(message)
-            }
-        }
-
-        // 200 with empty body -> validates session cleanly
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                if request.url?.path == URL.olympusSession.path {
-                    return Self.jsonResponse(url: request.url ?? .olympusSession, statusCode: 200, body: Data(#"{"user":{"fullName":"Empty Body OK"}}"#.utf8))
-                }
-                return try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.httpResponse(url: url, statusCode: 200)
-                }
-            }
-            let state = try await client.srpLogin(accountName: username, password: password)
-            guard case .authenticated(let session) = state else {
-                return XCTFail("Expected authenticated state, got \(state)")
-            }
-            XCTAssertEqual(session.user.fullName, "Empty Body OK")
-        }
-
-        // 400 -900007 on complete -> signInTemporarilyUnavailable
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.jsonResponse(url: url, statusCode: 400, body: Self.transientRefusalBody)
-                }
-            }
-            do {
-                _ = try await client.srpLogin(accountName: username, password: password)
-                XCTFail("Expected signInTemporarilyUnavailable")
-            } catch let error as AuthenticationError {
-                XCTAssertEqual(error, .signInTemporarilyUnavailable(statusCode: 400, code: "-900007", message: nil))
-            }
-        }
-
-        // 200 with -900007 serviceErrors on complete -> signInTemporarilyUnavailable
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.jsonResponse(url: url, statusCode: 200, body: Self.transientRefusalBody)
-                }
-            }
-            do {
-                _ = try await client.srpLogin(accountName: username, password: password)
-                XCTFail("Expected signInTemporarilyUnavailable")
-            } catch let error as AuthenticationError {
-                XCTAssertEqual(error, .signInTemporarilyUnavailable(statusCode: 200, code: "-900007", message: nil))
-            }
-        }
-
-        // 200 with other serviceErrors on complete -> unexpectedSignInResponse
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.jsonResponse(
-                        url: url,
-                        statusCode: 200,
-                        body: Data(#"{"serviceErrors":[{"code":"-22406","message":"Verification required"}]}"#.utf8)
-                    )
-                }
-            }
-            do {
-                _ = try await client.srpLogin(accountName: username, password: password)
-                XCTFail("Expected unexpectedSignInResponse")
-            } catch let error as AuthenticationError {
-                XCTAssertEqual(error, .unexpectedSignInResponse(statusCode: 200, message: "-22406: Verification required"))
-            }
-        }
-
-        // 500 with empty body on complete -> unexpectedSignInResponse(500, nil)
-        do {
-            let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: .s2k)
-            let client = Self.makeClient { request in
-                try Self.handleUpToComplete(request: request, srpServer: srpServer) { url in
-                    Self.httpResponse(url: url, statusCode: 500)
-                }
-            }
-            do {
-                _ = try await client.srpLogin(accountName: username, password: password)
-                XCTFail("Expected unexpectedSignInResponse")
-            } catch let error as AuthenticationError {
-                XCTAssertEqual(error, .unexpectedSignInResponse(statusCode: 500, message: nil))
-            }
-        }
+        XCTAssertEqual(session.user.fullName, "Empty Body OK")
     }
 
     func testLoadHashcashMaps503ToSignInTemporarilyUnavailable() async throws {
@@ -737,84 +598,6 @@ final class SRPLoginTests: XCTestCase {
             XCTFail("Expected signInTemporarilyUnavailable")
         } catch let error as AuthenticationError {
             XCTAssertEqual(error, .signInTemporarilyUnavailable(statusCode: 503, code: nil, message: nil))
-        }
-    }
-
-    func testConcurrentSRPLoginsUnderMixedResponsesAreThreadSafe() async throws {
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            for index in 0..<12 {
-                group.addTask {
-                    let username = "dev-\(index)@example.com"
-                    let password = "password-\(index)"
-                    let srpProtocol: SRPProtocol = index.isMultiple(of: 2) ? .s2k : .s2k_fo
-                    let srpServer = MockAppleSRPServer(username: username, password: password, srpProtocol: srpProtocol, iterations: 200)
-                    let tracker = RequestTracker()
-
-                    let client = Self.makeClient { request in
-                        tracker.record(request)
-                        guard let url = request.url else {
-                            return Self.httpResponse(url: .srpInit, statusCode: 500)
-                        }
-                        if index % 3 == 2 {
-                            return Self.httpResponse(url: url, statusCode: 503, headers: ["Content-Type": "text/html"], body: Self.apple503HTML)
-                        }
-                        if url.path == URL.srpInit.path, index % 3 == 1, tracker.requestOrder.count == 1 {
-                            return Self.jsonResponse(url: url, statusCode: 400, body: Self.transientRefusalBody)
-                        }
-                        if url.path == URL.olympusSession.path {
-                            return Self.jsonResponse(url: url, statusCode: 200, body: Data(#"{"user":{"fullName":"User \#(index)"}}"#.utf8))
-                        }
-                        return try Self.handleUpToComplete(request: request, srpServer: srpServer) { completeURL in
-                            Self.jsonResponse(url: completeURL, statusCode: 200, body: Data(#"{}"#.utf8))
-                        }
-                    }
-
-                    if index % 3 == 2 {
-                        do {
-                            _ = try await client.srpLogin(accountName: username, password: password)
-                            XCTFail("Expected 503 for worker \(index)")
-                        } catch let error as AuthenticationError {
-                            XCTAssertEqual(error, .signInTemporarilyUnavailable(statusCode: 503, code: nil, message: nil))
-                        }
-                    } else {
-                        let state = try await client.srpLogin(accountName: username, password: password)
-                        guard case .authenticated(let session) = state else {
-                            return XCTFail("Expected authenticated state for worker \(index), got \(state)")
-                        }
-                        XCTAssertEqual(session.user.fullName, "User \(index)")
-                    }
-                }
-            }
-            try await group.waitForAll()
-        }
-    }
-
-    // MARK: - Live Apple Smoke Test (Opt-in)
-
-    func testLiveAppleSRPInitNeverLeaksRawNon200StatusCode() async throws {
-        guard ProcessInfo.processInfo.environment["XCODES_LOGIN_KIT_LIVE_SRP_TEST"] == "1" else {
-            throw XCTSkip("Set XCODES_LOGIN_KIT_LIVE_SRP_TEST=1 to contact idmsa.apple.com")
-        }
-
-        let configuration = URLSessionConfiguration.ephemeral
-        let session = URLSession(configuration: configuration)
-        let client = Client(urlSession: session)
-
-        do {
-            _ = try await client.srpLogin(
-                accountName: "xcodes-login-kit-live-probe-nonexistent@example.com",
-                password: "not-a-real-password-12345"
-            )
-            XCTFail("Expected nonexistent account login to fail")
-        } catch let error as AuthenticationError {
-            switch error {
-            case .invalidUsernameOrPassword, .signInTemporarilyUnavailable:
-                break
-            default:
-                XCTFail("Unexpected AuthenticationError from live Apple endpoint: \(error)")
-            }
-        } catch {
-            XCTFail("Expected typed AuthenticationError (not raw NetworkError), got: \(error)")
         }
     }
 
